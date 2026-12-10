@@ -735,6 +735,36 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
             setattr(result, "data_sources", None)
         return result
 
+    @mock.patch("src.notification.get_config")
+    def test_market_snapshot_source_names_in_report_renderers(self, mock_get_config):
+        """Known sources without Korean names must not abort report generation."""
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        renderers = {
+            "daily": lambda result: service.generate_daily_report([result]),
+            "dashboard": lambda result: service.generate_dashboard_report([result]),
+            "single_stock": service.generate_single_stock_report,
+        }
+        for source, names in service._SOURCE_DISPLAY_NAMES.items():
+            for language, expected in (("zh", names["zh"]), ("en", names["en"]), ("ko", names["en"])):
+                result = self._source_result("AAPL", "Apple", 50, source)
+                result.report_language = language
+                result.market_snapshot = {"price": 100, "source": source}
+                for renderer, render in renderers.items():
+                    with self.subTest(source=source, language=language, renderer=renderer):
+                        self.assertIn(f"| {expected} |", render(result))
+
+    @mock.patch("src.notification.get_config")
+    def test_market_snapshot_unknown_source_is_preserved(self, mock_get_config):
+        mock_get_config.return_value = _make_config(report_renderer_enabled=False)
+        service = NotificationService()
+        for source, expected in (("custom_source", "custom_source"), (None, "N/A")):
+            result = self._source_result("AAPL", "Apple", 50, source)
+            result.report_language = "ko"
+            result.market_snapshot = {"price": 100, "source": source}
+            with self.subTest(source=source):
+                self.assertIn(f"| {expected} |", service.generate_single_stock_report(result))
+
     def test_signal_metadata_uses_resolved_eight_state_action(self):
         service = NotificationService()
         cases = [
@@ -2563,6 +2593,55 @@ class TestNotificationServiceReportGeneration(unittest.TestCase):
 
         self.assertTrue(ok)
         mock_post.assert_called_once()
+
+    @mock.patch("time.sleep")
+    @mock.patch("src.notification.get_config")
+    @mock.patch("requests.post")
+    def test_send_to_pushover_splits_a_section_longer_than_the_limit(
+        self, mock_post: mock.MagicMock, mock_get_config: mock.MagicMock, _mock_sleep: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(
+            pushover_user_key="USER",
+            pushover_api_token="TOKEN",
+        )
+        mock_post.return_value = _make_response(200, {"status": 1})
+        lines = [f"第{i:02d}行：缩量回踩均线获得支撑，等待放量确认后再加仓。" for i in range(40)]
+        content = "开头\n\n---\n\n" + "\n".join(lines) + "\n\n---\n\n结尾"
+
+        ok = NotificationService().send_to_pushover(content)
+
+        self.assertTrue(ok)
+        messages = [c.kwargs["data"]["message"] for c in mock_post.call_args_list]
+        self.assertTrue(all(len(m) <= 1024 for m in messages), [len(m) for m in messages])
+        delivered = "".join(messages)
+        for line in lines:
+            self.assertIn(line, delivered)
+
+    @mock.patch("time.sleep")
+    @mock.patch("src.notification.get_config")
+    @mock.patch("requests.post")
+    def test_send_to_pushover_skips_blank_chunks_for_exact_limit_line_with_blank_lines(
+        self, mock_post: mock.MagicMock, mock_get_config: mock.MagicMock, _mock_sleep: mock.MagicMock
+    ):
+        mock_get_config.return_value = _make_config(
+            pushover_user_key="USER",
+            pushover_api_token="TOKEN",
+        )
+        mock_post.return_value = _make_response(200, {"status": 1})
+        long_line = "A" * 1024
+        content = f"开头\n\n---\n\n\n{long_line}\n\n\n---\n\n结尾"
+
+        ok = NotificationService().send_to_pushover(content)
+
+        self.assertTrue(ok)
+        messages = [c.kwargs["data"]["message"] for c in mock_post.call_args_list]
+        self.assertTrue(messages)
+        self.assertTrue(all(len(m) <= 1024 for m in messages), [len(m) for m in messages])
+        self.assertTrue(all(m.strip() for m in messages), messages)
+        delivered = "".join(messages)
+        self.assertGreaterEqual(delivered.count("A"), len(long_line))
+        self.assertIn("开头", delivered)
+        self.assertIn("结尾", delivered)
 
     @mock.patch("src.notification.get_config")
     @mock.patch("requests.post")
